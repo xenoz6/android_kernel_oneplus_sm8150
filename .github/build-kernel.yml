@@ -1,0 +1,107 @@
+name: Build Kernel with Root
+
+on:
+  workflow_dispatch:
+    inputs:
+      root:
+        description: "Root solution"
+        type: choice
+        options: [all, ksu-next, bakasu, sukisu-ultra]
+        default: all
+      defconfig:
+        description: "Defconfig (use the one from your PC build)"
+        default: "vendor/sm8150-perf_defconfig"
+
+env:
+  # Use the same clang version that works on your PC
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJSON(inputs.root == 'all' && '["ksu-next","bakasu","sukisu-ultra"]' || format('["{0}"]', inputs.root)) }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Download clang
+        run: |
+          mkdir -p "$HOME/clang"
+          curl -fLSs "$CLANG_URL" | tar -xz -C "$HOME/clang"
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Remove any root already in the tree
+        run: |
+          rm -rf KernelSU KernelSU-Next BakaSU drivers/kernelsu
+          sed -i '/kernelsu/d' drivers/Makefile drivers/Kconfig
+
+      - name: Add root solution
+        run: |
+          case "${{ matrix.root }}" in
+            ksu-next)     REPO=KernelSU-Next/KernelSU-Next; SCRIPT_BRANCH=next; REF=legacy ;;
+            bakasu)       REPO=Baka-SU/BakaSU;              SCRIPT_BRANCH=main; REF=main ;;
+            sukisu-ultra) REPO=SukiSU-Ultra/SukiSU-Ultra;   SCRIPT_BRANCH=main; REF=builtin ;;
+          esac
+          curl -fLSs "https://raw.githubusercontent.com/$REPO/$SCRIPT_BRANCH/kernel/setup.sh" | bash -s "$REF"
+
+      - name: Build
+        run: |
+          ARGS=(O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+                OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+                CLANG_TRIPLE=aarch64-linux-gnu-
+                CROSS_COMPILE=aarch64-linux-gnu-
+                CROSS_COMPILE_ARM32=arm-linux-gnueabi-)
+          make "${ARGS[@]}" "${{ inputs.defconfig }}"
+          scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK
+          make "${ARGS[@]}" olddefconfig
+          grep CONFIG_KSU out/.config
+          grep -q '^CONFIG_KSU=y' out/.config
+          make "${ARGS[@]}" -j"$(nproc)"
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md
+          cat > AnyKernel3/anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=Xenoz Kernel
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          device.name1=guacamole
+          device.name2=OnePlus7Pro
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+          for img in Image.gz-dtb Image.gz Image; do
+            if [ -f "out/arch/arm64/boot/$img" ]; then
+              cp "out/arch/arm64/boot/$img" AnyKernel3/
+              exit 0
+            fi
+          done
+          echo "No kernel image found" && exit 1
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v6
+        with:
+          name: kernel-guacamole-${{ matrix.root }}-${{ github.run_number }}
+          path: AnyKernel3/
